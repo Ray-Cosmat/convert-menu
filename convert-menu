@@ -1,0 +1,934 @@
+#!/usr/bin/env python3
+"""convert-menu - convert files locally from your file manager's right-click menu.
+
+The result is written next to the original file, with the same name and the new
+extension. An existing file is never overwritten: "photo (1).jpg", "photo (2).jpg", ...
+
+Usage:
+  convert-menu FILE...                    pick a target format from a menu, then convert
+  convert-menu --to FORMAT FILE...        convert without a menu
+  convert-menu --list FILE...             print the formats available for these files
+  convert-menu --integrate WHAT           add right-click entries to file managers
+  convert-menu --remove WHAT              remove them again
+  convert-menu --doctor                   show detected tools, menus and file managers
+
+WHAT is "auto" (every detected file manager), "all", or a comma-separated list of:
+  ski, thunar, nautilus, caja, nemo, dolphin, pcmanfm
+Add --picker to --integrate to get one "Convert..." entry that opens a format menu
+instead of one entry per format (Ski and Thunar; the others always use the menu).
+
+Environment:
+  CONVERT_MENU_PICKER   dmenu-style command used for the format menu,
+                        e.g. CONVERT_MENU_PICKER="rofi -dmenu -p Convert"
+  CONVERT_MENU_LANG     en | ru  (default: taken from your locale)
+
+Optional programs, only the formats whose tools are installed are offered:
+  images       ImageMagick (magick or convert); heic/avif need libheif, svg needs librsvg
+  audio/video  ffmpeg
+  documents    LibreOffice (doc/docx/odt/rtf, xls/xlsx/ods/csv, ppt/pptx/odp), pandoc
+  pdf          poppler (pdftoppm, pdftotext)
+  menus        wofi, fuzzel, rofi, bemenu, dmenu, zenity, kdialog, yad, fzf (in a terminal)
+  notifications  notify-send (libnotify) or kdialog
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+__version__ = "1.0.0"
+
+SELF = Path(__file__).resolve()
+MARK = "managed by convert-menu"
+ENTRY_PREFIX = "convert-menu-"  # file-name prefix for JSON entries (Ski)
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+LOG = CACHE / "convert-menu.log"
+
+
+def xdg_data() -> Path:
+    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+
+
+def xdg_config() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+
+
+# ------------------------------------------------------------------- i18n ---
+
+def _lang() -> str:
+    forced = os.environ.get("CONVERT_MENU_LANG")
+    if forced:
+        return forced[:2].lower()
+    for var in ("LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"):
+        if os.environ.get(var):
+            return os.environ[var][:2].lower()
+    return "en"
+
+
+LANG = _lang()
+
+TEXT = {
+    "prompt": ("Convert to…", "Конвертировать в…"),
+    "no_files": ("No files selected", "Не выбрано ни одного файла"),
+    "no_common": ("No common target formats for the selected files, or the required "
+                  "programs are not installed (run: convert-menu --doctor)",
+                  "Для выбранных файлов нет общих форматов или не установлены нужные "
+                  "программы (запусти: convert-menu --doctor)"),
+    "unavailable": ("Format “{fmt}” is not available for the selected files",
+                    "Формат «{fmt}» недоступен для выбранных файлов"),
+    "started": ("Converting {n} file(s) to {fmt}…", "Конвертирую в {fmt}: файлов {n}…"),
+    "done_one": ("Done: {name}", "Готово: {name}"),
+    "done_many": ("Done: {n} file(s) → {fmt}", "Готово: {n} файл(ов) → {fmt}"),
+    "failed": ("Could not convert {name}:\n{err}\n(details: {log})",
+               "Не удалось сконвертировать {name}:\n{err}\n(подробности: {log})"),
+    "empty": ("the result is empty", "получился пустой файл"),
+    "lo_nofile": ("LibreOffice produced no output file", "LibreOffice не создал файл"),
+    "no_picker": ("No menu program found. Install one of: wofi, rofi, fuzzel, zenity, "
+                  "kdialog (or use --to FORMAT)",
+                  "Не найдена программа для меню. Установи одну из: wofi, rofi, fuzzel, "
+                  "zenity, kdialog (или используй --to ФОРМАТ)"),
+    "entry_to": ("Convert to {fmt}", "Конвертировать в {fmt}"),
+    "entry_picker": ("Convert…", "Конвертировать…"),
+    "comment": ("Convert the selected files to another format",
+                "Конвертировать выбранные файлы в другой формат"),
+    "submenu": ("Convert", "Конвертировать"),
+    "item_to": ("to {fmt}", "в {fmt}"),
+    "installed": ("{fm}: {n} menu item(s) written to {where}",
+                  "{fm}: пунктов меню записано: {n} ({where})"),
+    "removed": ("{fm}: removed {n} item(s)", "{fm}: удалено пунктов: {n}"),
+    "none_detected": ("No supported file manager detected. Use --integrate FM explicitly "
+                      "(ski, thunar, nautilus, caja, nemo, dolphin, pcmanfm).",
+                      "Поддерживаемых файловых менеджеров не найдено. Укажи явно: "
+                      "--integrate FM (ski, thunar, nautilus, caja, nemo, dolphin, pcmanfm)."),
+    "unknown_fm": ("Unknown file manager: {fm}", "Неизвестный файловый менеджер: {fm}"),
+}
+
+
+def tr(key: str, **kw) -> str:
+    en, ru = TEXT[key]
+    return (ru if LANG == "ru" else en).format(**kw)
+
+
+# ---------------------------------------------------------------- formats ---
+
+ALIASES = {
+    "jpeg": "jpg", "jpe": "jpg", "tif": "tiff", "htm": "html",
+    "markdown": "md", "oga": "ogg", "aif": "aiff", "mpeg": "mpg",
+}
+
+
+def norm(ext: str) -> str:
+    ext = ext.lower().lstrip(".")
+    return ALIASES.get(ext, ext)
+
+
+def literal_exts(canon: str) -> list[str]:
+    return [canon] + [a for a, c in ALIASES.items() if c == canon]
+
+
+IMAGE_SRC = {"png", "jpg", "webp", "gif", "bmp", "tiff", "avif", "heic", "heif", "ico", "svg"}
+IMAGE_DST = ["png", "jpg", "webp", "avif", "gif", "bmp", "tiff", "ico", "pdf"]
+MULTIFRAME = {"gif", "webp", "tiff", "ico", "avif", "heic", "heif"}
+
+AUDIO_SRC = {"mp3", "wav", "flac", "ogg", "opus", "m4a", "aac", "wma", "aiff"}
+AUDIO_DST = ["mp3", "wav", "flac", "ogg", "opus", "m4a", "aac"]
+
+VIDEO_SRC = {"mp4", "mkv", "webm", "avi", "mov", "flv", "wmv", "m4v", "mpg"}
+VIDEO_DST = ["mp4", "mkv", "webm", "avi", "mov", "gif"]
+VIDEO_AUDIO_DST = ["mp3", "ogg", "opus", "flac", "wav", "m4a"]
+
+DOC_SRC = {"doc", "docx", "odt", "rtf"}
+DOC_DST = ["pdf", "docx", "odt", "rtf", "txt", "html"]
+SHEET_SRC = {"xls", "xlsx", "ods", "csv"}
+SHEET_DST = ["pdf", "xlsx", "ods", "csv", "html"]
+SLIDE_SRC = {"ppt", "pptx", "odp"}
+SLIDE_DST = ["pdf", "pptx", "odp"]
+
+MARKUP_SRC = {"md", "html", "txt", "rst", "tex", "epub"}
+MARKUP_DST = ["md", "html", "docx", "odt", "epub", "txt", "rst"]
+
+PDF_IMAGE_DST = ["png", "jpg"]  # first page only
+
+ALL_SRC = (IMAGE_SRC | AUDIO_SRC | VIDEO_SRC | DOC_SRC | SHEET_SRC | SLIDE_SRC
+           | MARKUP_SRC | {"pdf"})
+DISPLAY_ORDER = (IMAGE_DST + AUDIO_DST + VIDEO_DST + VIDEO_AUDIO_DST + DOC_DST + SHEET_DST
+                 + SLIDE_DST + MARKUP_DST + PDF_IMAGE_DST + ["txt"])
+
+LO_FILTER = {
+    "pdf": "pdf", "docx": "docx", "odt": "odt", "rtf": "rtf",
+    "txt": "txt:Text (encoded):UTF8", "html": "html",
+    "xlsx": "xlsx", "ods": "ods", "csv": "csv",
+    "pptx": "pptx", "odp": "odp",
+}
+
+AUDIO_ARGS = {
+    "mp3": ["-vn", "-c:a", "libmp3lame", "-q:a", "2"],
+    "ogg": ["-vn", "-c:a", "libvorbis", "-q:a", "5"],
+    "opus": ["-vn", "-c:a", "libopus", "-b:a", "128k"],
+    "m4a": ["-vn", "-c:a", "aac", "-b:a", "192k"],
+    "aac": ["-vn", "-c:a", "aac", "-b:a", "192k"],
+    "flac": ["-vn", "-c:a", "flac"],
+    "wav": ["-vn", "-c:a", "pcm_s16le"],
+}
+_H264 = ["-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "medium",
+         "-crf", "23", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k"]
+VIDEO_ARGS = {
+    "mp4": _H264 + ["-movflags", "+faststart"],
+    "mov": _H264 + ["-movflags", "+faststart"],
+    "mkv": _H264,
+    "webm": ["-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libvpx-vp9", "-crf", "32",
+             "-b:v", "0", "-row-mt", "1", "-c:a", "libopus", "-b:a", "128k"],
+    "avi": ["-map", "0:v:0", "-map", "0:a:0?", "-c:v", "mpeg4", "-q:v", "4",
+            "-c:a", "libmp3lame", "-q:a", "3"],
+    "gif": ["-an", "-vf", "fps=12,scale='min(480,iw)':-1:flags=lanczos", "-loop", "0"],
+}
+
+
+# ------------------------------------------------------------------ tools ---
+
+def _which(*names: str) -> str | None:
+    for n in names:
+        p = shutil.which(n)
+        if p:
+            return p
+    return None
+
+
+def tool(backend: str) -> str | None:
+    return {
+        "image": lambda: _which("magick", "convert"),
+        "ffmpeg": lambda: _which("ffmpeg"),
+        "office": lambda: _which("soffice", "libreoffice"),
+        "pandoc": lambda: _which("pandoc"),
+        "pdfimage": lambda: _which("pdftoppm"),
+        "pdftext": lambda: _which("pdftotext"),
+    }[backend]()
+
+
+def run(cmd: list[str], timeout: int | None = None) -> None:
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if p.returncode != 0:
+        tail = "\n".join((p.stderr or p.stdout or "").strip().splitlines()[-5:])
+        raise RuntimeError(tail or f"{Path(cmd[0]).name}: exit code {p.returncode}")
+
+
+_IM_MODES: dict[str, str] | None = None
+IM_NAME = {"jpg": "JPEG", "tiff": "TIFF"}
+
+
+def im_modes() -> dict[str, str]:
+    """What ImageMagick can do: {FORMAT: 'rw+'}. Empty if it could not be probed."""
+    global _IM_MODES
+    if _IM_MODES is None:
+        _IM_MODES = {}
+        exe = tool("image")
+        if exe:
+            try:
+                out = subprocess.run([exe, "-list", "format"], capture_output=True,
+                                     text=True, timeout=30).stdout
+            except (OSError, subprocess.SubprocessError):
+                out = ""
+            for line in out.splitlines():
+                parts = line.split()
+                for tok in parts[1:4]:
+                    if re.fullmatch(r"[r-][w-][+-]", tok):
+                        _IM_MODES[parts[0].rstrip("*").upper()] = tok
+                        break
+    return _IM_MODES
+
+
+def im_can(fmt: str, op: str) -> bool:
+    """op: 'r' read, 'w' write. If the format list is unknown, assume yes."""
+    modes = im_modes()
+    if not modes:
+        return True
+    mode = modes.get(IM_NAME.get(fmt, fmt.upper()), "---")
+    return mode[0] == "r" if op == "r" else mode[1] == "w"
+
+
+# ------------------------------------------------------------- converters ---
+# Each one writes its result to `tmp`, which has the same extension as `dst`.
+
+def conv_image(src: Path, dst: Path, tmp: Path) -> None:
+    s, t = norm(src.suffix), dst.suffix[1:]
+    pre: list[str] = []
+    if s == "svg":
+        pre = ["-background", "none", "-density", "192"]
+    inp = str(src)
+    keep_anim = t in ("gif", "webp") and s in ("gif", "webp")
+    if s in MULTIFRAME and not keep_anim:
+        inp += "[0]"  # first frame only
+    extra = ["-auto-orient"]
+    if t == "jpg":
+        extra += ["-background", "white", "-alpha", "remove", "-alpha", "off", "-quality", "92"]
+    elif t == "webp":
+        extra += ["-quality", "90"]
+    elif t == "avif":
+        extra += ["-quality", "60"]
+    elif t == "ico":
+        extra += ["-define", "icon:auto-resize=256,128,64,48,32,16"]
+    # "format:path": a missing encoder fails loudly instead of writing another format
+    fmt = {"jpg": "jpeg"}.get(t, t)
+    run([tool("image")] + pre + [inp] + extra + [f"{fmt}:{tmp}"])
+
+
+def conv_ffmpeg(src: Path, dst: Path, tmp: Path) -> None:
+    s, t = norm(src.suffix), dst.suffix[1:]
+    cmd = [tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(src)]
+    if t in AUDIO_ARGS:
+        cmd += AUDIO_ARGS[t]
+    else:
+        cmd += VIDEO_ARGS[t]
+        if s == "gif" and t in ("mp4", "mov", "mkv", "avi"):
+            cmd += ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]  # even size for h264
+    run(cmd + [str(tmp)])
+
+
+def conv_office(src: Path, dst: Path, tmp: Path) -> None:
+    t = dst.suffix[1:]
+    # separate profile: works even while a LibreOffice window is open
+    profile = Path(tempfile.gettempdir()) / f"convert-menu-lo-{os.getuid()}"
+    with tempfile.TemporaryDirectory(prefix="convert-menu-") as out:
+        run([tool("office"), f"-env:UserInstallation={profile.as_uri()}", "--headless",
+             "--norestore", "--convert-to", LO_FILTER[t], "--outdir", out, str(src)],
+            timeout=900)
+        res = Path(out) / f"{src.stem}.{t}"
+        if not res.exists():
+            raise RuntimeError(tr("lo_nofile"))
+        shutil.move(str(res), str(tmp))
+
+
+def conv_pandoc(src: Path, dst: Path, tmp: Path) -> None:
+    t = dst.suffix[1:]
+    cmd = [tool("pandoc"), str(src), "-o", str(tmp)]
+    if t == "md":
+        cmd += ["-t", "gfm", "--wrap=none"]
+    elif t == "txt":
+        cmd += ["-t", "plain", "--wrap=none"]
+    elif t == "html":
+        cmd += ["-s", "--metadata", f"pagetitle={src.stem}"]
+    elif t == "epub":
+        cmd += ["--metadata", f"title={src.stem}"]
+    run(cmd)
+
+
+def conv_pdfimage(src: Path, dst: Path, tmp: Path) -> None:
+    t = dst.suffix[1:]
+    prefix = tmp.with_suffix("")  # pdftoppm appends the extension itself
+    run([tool("pdfimage"), "-f", "1", "-l", "1", "-r", "150",
+         "-png" if t == "png" else "-jpeg", "-singlefile", str(src), str(prefix)])
+    out = prefix.with_name(prefix.name + "." + t)
+    if out != tmp:
+        shutil.move(str(out), str(tmp))
+
+
+def conv_pdftext(src: Path, dst: Path, tmp: Path) -> None:
+    run([tool("pdftext"), "-layout", str(src), str(tmp)])
+
+
+FUNCS = {
+    "image": conv_image, "ffmpeg": conv_ffmpeg, "office": conv_office,
+    "pandoc": conv_pandoc, "pdfimage": conv_pdfimage, "pdftext": conv_pdftext,
+}
+
+
+def options(ext: str) -> dict:
+    """Target format -> converter function, for a source with this extension."""
+    ext = norm(ext)
+    out: dict = {}
+
+    def add(targets, backend):
+        if not tool(backend):
+            return
+        if backend == "image":
+            targets = [t for t in targets if im_can(t, "w")]
+        for t in targets:
+            if t != ext and t not in out:
+                out[t] = FUNCS[backend]
+
+    if ext in IMAGE_SRC:
+        if im_can(ext, "r"):
+            add(IMAGE_DST, "image")
+        if ext == "gif":
+            add(["mp4", "webm"], "ffmpeg")
+    elif ext in AUDIO_SRC:
+        add(AUDIO_DST, "ffmpeg")
+    elif ext in VIDEO_SRC:
+        add(VIDEO_DST, "ffmpeg")
+        add(VIDEO_AUDIO_DST, "ffmpeg")
+    elif ext in DOC_SRC:
+        add(DOC_DST, "office")
+        if ext in ("docx", "odt"):
+            add(["md", "epub"], "pandoc")
+    elif ext in SHEET_SRC:
+        add(SHEET_DST, "office")
+    elif ext in SLIDE_SRC:
+        add(SLIDE_DST, "office")
+    elif ext in MARKUP_SRC:
+        add(MARKUP_DST, "pandoc")
+    elif ext == "pdf":
+        add(PDF_IMAGE_DST, "pdfimage")
+        add(["txt"], "pdftext")
+    return out
+
+
+def targets_map() -> dict[str, list[str]]:
+    """target format -> source extensions it is offered for (given installed tools)."""
+    tmap: dict[str, list[str]] = {}
+    for s in sorted(ALL_SRC):
+        for t in options(s):
+            tmap.setdefault(t, []).append(s)
+    return tmap
+
+
+def ordered_targets(tmap: dict[str, list[str]]) -> list[str]:
+    seen: list[str] = []
+    for t in DISPLAY_ORDER:
+        if t in tmap and t not in seen:
+            seen.append(t)
+    return seen
+
+
+def all_literals(srcs) -> list[str]:
+    out: list[str] = []
+    for s in srcs:
+        out += literal_exts(s)
+    return sorted(set(out))
+
+
+# ------------------------------------------------------------ menu / notify ---
+
+def notify(msg: str, urgency: str = "normal") -> None:
+    print(msg, file=sys.stderr)
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send", "-a", "convert-menu", "-u", urgency, "convert-menu", msg],
+                       check=False)
+    elif shutil.which("kdialog"):
+        subprocess.run(["kdialog", "--passivepopup", msg, "6", "--title", "convert-menu"],
+                       check=False)
+
+
+def log(msg: str) -> None:
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with LOG.open("a", encoding="utf-8") as fh:
+            fh.write(f"{time.strftime('%F %T')}  {msg}\n")
+    except OSError:
+        pass
+
+
+GUI_PICKERS = ["wofi", "fuzzel", "rofi", "bemenu", "dmenu", "zenity", "kdialog", "yad"]
+
+
+def available_pickers() -> list[str]:
+    names = [p for p in GUI_PICKERS if shutil.which(p)]
+    if shutil.which("fzf"):
+        names.append("fzf")
+    return names
+
+
+def _picker_cmd(name: str, choices: list[str], prompt: str) -> tuple[list[str], bool]:
+    """Returns (command, reads_choices_from_stdin)."""
+    if name == "wofi":
+        return (["wofi", "--dmenu", "--prompt", prompt, "--cache-file", "/dev/null",
+                 "--sort-order", "default"], True)
+    if name == "fuzzel":
+        return ["fuzzel", "--dmenu", "--prompt", prompt + " "], True
+    if name == "rofi":
+        return ["rofi", "-dmenu", "-i", "-p", prompt], True
+    if name == "bemenu":
+        return ["bemenu", "-p", prompt], True
+    if name == "dmenu":
+        return ["dmenu", "-p", prompt], True
+    if name == "fzf":
+        return ["fzf", "--prompt", prompt + " ", "--height", "40%", "--reverse"], True
+    if name == "zenity":
+        return (["zenity", "--list", "--title", prompt, "--text", prompt,
+                 "--column", "Format", "--hide-header"] + choices, False)
+    if name == "kdialog":
+        return (["kdialog", "--title", prompt, "--menu", prompt]
+                + [x for c in choices for x in (c, c)], False)
+    if name == "yad":
+        return (["yad", "--list", "--title", prompt, "--column", "Format", "--no-headers",
+                 "--print-column", "1", "--separator", ""] + choices, False)
+    raise ValueError(name)
+
+
+def _numbered(choices: list[str], prompt: str) -> str | None:
+    print(prompt, file=sys.stderr)
+    for i, c in enumerate(choices, 1):
+        print(f"  {i:2d}) {c}", file=sys.stderr)
+    try:
+        ans = input("> ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    if ans.isdigit() and 1 <= int(ans) <= len(choices):
+        return choices[int(ans) - 1]
+    return ans if ans in choices else None
+
+
+def pick(choices: list[str], prompt: str) -> str | None:
+    data = "\n".join(choices) + "\n"
+
+    def ask(cmd: list[str], via_stdin: bool, tty: bool = False) -> str | None:
+        p = subprocess.run(cmd, input=data if via_stdin else None, stdout=subprocess.PIPE,
+                           stderr=None if tty else subprocess.PIPE, text=True)
+        sel = p.stdout.strip()
+        return sel if p.returncode == 0 and sel in choices else None
+
+    custom = os.environ.get("CONVERT_MENU_PICKER")
+    if custom:
+        return ask(shlex.split(custom), True)
+    if sys.stdin.isatty():  # started from a terminal (ranger, lf, yazi, plain shell...)
+        if shutil.which("fzf"):
+            return ask(*_picker_cmd("fzf", choices, prompt), tty=True)
+        return _numbered(choices, prompt)
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+    order = list(GUI_PICKERS)
+    if "kde" in desktop:
+        order.insert(0, "kdialog")
+    elif any(d in desktop for d in ("gnome", "cinnamon", "mate", "xfce", "budgie", "unity")):
+        order.insert(0, "zenity")
+    for name in order:
+        if shutil.which(name):
+            return ask(*_picker_cmd(name, choices, prompt))
+    notify(tr("no_picker"), "critical")
+    return None
+
+
+def unique(path: Path) -> Path:
+    if not path.exists():
+        return path
+    n = 1
+    while True:
+        cand = path.with_name(f"{path.stem} ({n}){path.suffix}")
+        if not cand.exists():
+            return cand
+        n += 1
+
+
+# ----------------------------------------------------- file manager support ---
+
+MIMES = ("image/*;audio/*;video/*;application/pdf;application/msword;application/rtf;"
+         "text/rtf;text/html;text/plain;text/markdown;text/csv;text/x-rst;text/x-tex;"
+         "application/epub+zip;application/vnd.ms-excel;application/vnd.ms-powerpoint;"
+         "application/vnd.oasis.opendocument.text;"
+         "application/vnd.oasis.opendocument.spreadsheet;"
+         "application/vnd.oasis.opendocument.presentation;"
+         "application/vnd.openxmlformats-officedocument.wordprocessingml.document;"
+         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;"
+         "application/vnd.openxmlformats-officedocument.presentationml.presentation;")
+
+
+def _write(path: Path, text: str, mode: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    if mode is not None:
+        path.chmod(mode)
+
+
+def _remove_marked(d: Path) -> int:
+    """Delete files in d that contain our marker (so foreign files are never touched)."""
+    n = 0
+    if d.is_dir():
+        for f in d.iterdir():
+            try:
+                if f.is_file() and MARK in f.read_text(encoding="utf-8", errors="ignore"):
+                    f.unlink()
+                    n += 1
+            except OSError:
+                pass
+    return n
+
+
+def _q(path: Path) -> str:
+    return shlex.quote(str(path))
+
+
+# --- Ski (plugin "Custom actions": one JSON file per menu entry) ---
+
+def ski_dir() -> Path:
+    return xdg_config() / "ski" / "actions"
+
+
+def install_ski(picker: bool) -> tuple[int, str]:
+    d = ski_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    remove_ski()
+    tmap = targets_map()
+    entries: list[tuple[str, dict]] = []
+    if picker:
+        every = sorted({s for srcs in tmap.values() for s in srcs})
+        entries.append(("menu", {"name": tr("entry_picker"), "command": f'{_q(SELF)} "$@"',
+                                 "extensions": all_literals(every), "files_only": True}))
+    else:
+        for t in ordered_targets(tmap):
+            entries.append((t, {"name": tr("entry_to", fmt=t.upper()),
+                                "command": f'{_q(SELF)} --to {t} "$@"',
+                                "extensions": all_literals(tmap[t]), "files_only": True}))
+    for key, data in entries:
+        with (d / f"{ENTRY_PREFIX}{key}.json").open("w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+    return len(entries), str(d)
+
+
+def remove_ski() -> int:
+    d, n = ski_dir(), 0
+    if d.is_dir():
+        for f in d.glob(ENTRY_PREFIX + "*.json"):
+            f.unlink()
+            n += 1
+    return n
+
+
+# --- Thunar (custom actions, uca.xml; real sub-menu when per-format) ---
+
+def uca_path() -> Path:
+    return xdg_config() / "Thunar" / "uca.xml"
+
+
+def _uca_strip(root) -> int:
+    n = 0
+    for a in list(root.findall("action")):
+        if MARK in (a.findtext("description") or ""):
+            root.remove(a)
+            n += 1
+    return n
+
+
+def _uca_load(path: Path):
+    import xml.etree.ElementTree as ET
+    if path.exists():
+        root = ET.parse(path).getroot()
+        bak = path.with_name("uca.xml.bak")
+        has_user_actions = any(MARK not in (a.findtext("description") or "")
+                               for a in root.findall("action"))
+        if has_user_actions and not bak.exists():  # keep the first copy of the user's file
+            shutil.copy(path, bak)
+        return root
+    return ET.Element("actions")
+
+
+def _uca_save(root, path: Path) -> None:
+    import xml.etree.ElementTree as ET
+    ET.indent(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ET.ElementTree(root).write(path, encoding="UTF-8", xml_declaration=True)
+
+
+def install_thunar(picker: bool) -> tuple[int, str]:
+    import xml.etree.ElementTree as ET
+    path = uca_path()
+    root = _uca_load(path)
+    _uca_strip(root)
+    tmap = targets_map()
+    base = int(time.time() * 1_000_000)
+
+    def add(i, name, submenu, command, desc, patterns):
+        act = ET.SubElement(root, "action")
+        for tag, text in (("icon", "document-save-as"), ("name", name), ("submenu", submenu),
+                          ("unique-id", f"{base + i}-{i + 1}"), ("command", command),
+                          ("description", f"{desc} ({MARK})"), ("range", "*"),
+                          ("patterns", patterns)):
+            ET.SubElement(act, tag).text = text
+        for flag in ("audio-files", "image-files", "other-files", "text-files", "video-files"):
+            ET.SubElement(act, flag)
+
+    def pats(srcs):
+        return ";".join(f"*.{e};*.{e.upper()}" for e in all_literals(srcs))
+
+    if picker:
+        every = sorted({s for srcs in tmap.values() for s in srcs})
+        add(0, tr("entry_picker"), "", f"{_q(SELF)} %F", tr("comment"), pats(every))
+        count = 1
+    else:
+        order = ordered_targets(tmap)
+        for i, t in enumerate(order):
+            add(i, tr("item_to", fmt=t.upper()), tr("submenu"), f"{_q(SELF)} --to {t} %F",
+                tr("entry_to", fmt=t.upper()), pats(tmap[t]))
+        count = len(order)
+    _uca_save(root, path)
+    return count, str(path)
+
+
+def remove_thunar() -> int:
+    path = uca_path()
+    if not path.exists():
+        return 0
+    root = _uca_load(path)
+    n = _uca_strip(root)
+    _uca_save(root, path)
+    return n
+
+
+# --- GNOME Files (Nautilus) and Caja: executable scripts ---
+
+def _script_text() -> str:
+    return f'#!/bin/sh\n# {MARK}\nexec {_q(SELF)} "$@"\n'
+
+
+def nautilus_dir() -> Path:
+    return xdg_data() / "nautilus" / "scripts"
+
+
+def install_nautilus(picker: bool) -> tuple[int, str]:
+    d = nautilus_dir()
+    remove_nautilus()
+    _write(d / tr("entry_picker"), _script_text(), 0o755)
+    return 1, str(d)
+
+
+def remove_nautilus() -> int:
+    return _remove_marked(nautilus_dir())
+
+
+def caja_dir() -> Path:
+    return xdg_config() / "caja" / "scripts"
+
+
+def install_caja(picker: bool) -> tuple[int, str]:
+    d = caja_dir()
+    remove_caja()
+    _write(d / tr("entry_picker"), _script_text(), 0o755)
+    return 1, str(d)
+
+
+def remove_caja() -> int:
+    return _remove_marked(caja_dir())
+
+
+# --- Nemo (.nemo_action) ---
+
+def nemo_dir() -> Path:
+    return xdg_data() / "nemo" / "actions"
+
+
+def install_nemo(picker: bool) -> tuple[int, str]:
+    d = nemo_dir()
+    remove_nemo()
+    exts = ";".join(all_literals(ALL_SRC)) + ";"
+    text = (f"[Nemo Action]\n# {MARK}\n"
+            f"Name={TEXT['entry_picker'][0]}\nName[ru]={TEXT['entry_picker'][1]}\n"
+            f"Comment={TEXT['comment'][0]}\nComment[ru]={TEXT['comment'][1]}\n"
+            f"Exec={_q(SELF)} %F\nIcon-Name=document-save-as\n"
+            f"Selection=notnone\nExtensions={exts}\nQuote=double\n")
+    _write(d / "convert-menu.nemo_action", text)
+    return 1, str(d)
+
+
+def remove_nemo() -> int:
+    return _remove_marked(nemo_dir())
+
+
+# --- Dolphin / KDE (service menu) ---
+
+def dolphin_dir() -> Path:
+    return xdg_data() / "kio" / "servicemenus"
+
+
+def install_dolphin(picker: bool) -> tuple[int, str]:
+    d = dolphin_dir()
+    remove_dolphin()
+    text = (f"[Desktop Entry]\n# {MARK}\nType=Service\n"
+            f"X-KDE-ServiceTypes=KonqPopupMenu/Plugin\nMimeType={MIMES}\n"
+            f"Actions=convertMenu\nIcon=document-save-as\n\n"
+            f"[Desktop Action convertMenu]\n"
+            f"Name={TEXT['entry_picker'][0]}\nName[ru]={TEXT['entry_picker'][1]}\n"
+            f"Icon=document-save-as\nExec={_q(SELF)} %F\n")
+    _write(d / "convert-menu.desktop", text, 0o755)  # KDE trusts executable service menus
+    return 1, str(d)
+
+
+def remove_dolphin() -> int:
+    return _remove_marked(dolphin_dir())
+
+
+# --- PCManFM / PCManFM-Qt / LXQt (libfm "file-manager actions") ---
+
+def pcmanfm_dir() -> Path:
+    return xdg_data() / "file-manager" / "actions"
+
+
+def install_pcmanfm(picker: bool) -> tuple[int, str]:
+    d = pcmanfm_dir()
+    remove_pcmanfm()
+    text = (f"[Desktop Entry]\n# {MARK}\nType=Action\n"
+            f"Name={TEXT['entry_picker'][0]}\nName[ru]={TEXT['entry_picker'][1]}\n"
+            f"Icon=document-save-as\nProfiles=default;\n\n"
+            f"[X-Action-Profile default]\nMimeTypes={MIMES}\nExec={_q(SELF)} %F\n"
+            f"Name={TEXT['entry_picker'][0]}\n")
+    _write(d / "convert-menu.desktop", text)
+    return 1, str(d)
+
+
+def remove_pcmanfm() -> int:
+    return _remove_marked(pcmanfm_dir())
+
+
+FILE_MANAGERS = {
+    "ski": (("ski",), install_ski, remove_ski),
+    "thunar": (("thunar",), install_thunar, remove_thunar),
+    "nautilus": (("nautilus",), install_nautilus, remove_nautilus),
+    "caja": (("caja",), install_caja, remove_caja),
+    "nemo": (("nemo",), install_nemo, remove_nemo),
+    "dolphin": (("dolphin",), install_dolphin, remove_dolphin),
+    "pcmanfm": (("pcmanfm", "pcmanfm-qt"), install_pcmanfm, remove_pcmanfm),
+}
+RESTART_HINT = {
+    "thunar": "thunar -q",
+    "nautilus": "nautilus -q",
+    "nemo": "nemo -q",
+    "caja": "caja -q",
+}
+
+
+def _resolve_fms(what: str, for_install: bool) -> list[str]:
+    what = what.strip().lower()
+    if what == "all":
+        return list(FILE_MANAGERS)
+    if what == "auto":
+        found = [n for n, (bins, _, _) in FILE_MANAGERS.items() if _which(*bins)]
+        return found
+    names = [w.strip() for w in what.split(",") if w.strip()]
+    for n in names:
+        if n not in FILE_MANAGERS:
+            raise SystemExit(tr("unknown_fm", fm=n))
+    return names
+
+
+def cmd_integrate(what: str, picker: bool) -> int:
+    fms = _resolve_fms(what, True)
+    if not fms:
+        print(tr("none_detected"))
+        return 1
+    for fm in fms:
+        n, where = FILE_MANAGERS[fm][1](picker)
+        print(tr("installed", fm=fm, n=n, where=where))
+        if fm in RESTART_HINT:
+            print(f"    -> {RESTART_HINT[fm]}")
+        if fm == "ski":
+            print("    -> Ski: Settings → Plugins → Custom actions")
+    return 0
+
+
+def cmd_remove(what: str) -> int:
+    fms = _resolve_fms(what, False) if what != "auto" else list(FILE_MANAGERS)
+    for fm in fms:
+        print(tr("removed", fm=fm, n=FILE_MANAGERS[fm][2]()))
+    return 0
+
+
+# ----------------------------------------------------------------- doctor ---
+
+def cmd_doctor() -> int:
+    print(f"convert-menu {__version__}   python {sys.version.split()[0]}   script: {SELF}")
+    print("\nConverters:")
+    names = {"image": "ImageMagick", "ffmpeg": "ffmpeg", "office": "LibreOffice",
+             "pandoc": "pandoc", "pdfimage": "pdftoppm (poppler)", "pdftext": "pdftotext (poppler)"}
+    for key, label in names.items():
+        print(f"  {label:22s} {tool(key) or '— not found'}")
+    modes = im_modes()
+    if modes:
+        caps = []
+        for fmt in ("PNG", "JPEG", "WEBP", "AVIF", "HEIC", "SVG", "GIF", "TIFF", "ICO", "PDF"):
+            caps.append(f"{fmt}:{modes.get(fmt, '---')[:2]}")
+        print("  ImageMagick formats    " + "  ".join(caps) + "   (r = read, w = write)")
+    print("\nMenus for the format picker:")
+    pickers = available_pickers()
+    print("  " + (", ".join(pickers) if pickers else "— none (install wofi, rofi, zenity or kdialog)"))
+    print("\nNotifications:")
+    print("  " + (_which("notify-send", "kdialog") or "— none (install libnotify)"))
+    print("\nFile managers found:")
+    found = [n for n, (bins, _, _) in FILE_MANAGERS.items() if _which(*bins)]
+    print("  " + (", ".join(found) if found else "— none of the supported ones"))
+    print("\nFormats offered per source type:")
+    for ext in ("png", "mp3", "mp4", "docx", "xlsx", "pptx", "md", "pdf"):
+        print(f"  {ext:5s} → {' '.join(options(ext)) or '—'}")
+    print(f"\nLog: {LOG}")
+    return 0
+
+
+# ------------------------------------------------------------------- main ---
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="convert-menu", description="Local file converter")
+    ap.add_argument("files", nargs="*", help="files to convert")
+    ap.add_argument("--to", metavar="FORMAT", help="target format (skips the menu)")
+    ap.add_argument("--list", action="store_true", help="list available formats and exit")
+    ap.add_argument("--integrate", metavar="WHAT", help="add right-click entries (auto|all|ski,thunar,...)")
+    ap.add_argument("--remove", metavar="WHAT", help="remove right-click entries")
+    ap.add_argument("--picker", action="store_true",
+                    help="with --integrate: a single entry that opens a format menu")
+    ap.add_argument("--doctor", action="store_true", help="show detected tools and menus")
+    ap.add_argument("--version", action="version", version=f"convert-menu {__version__}")
+    args = ap.parse_args()
+
+    if args.doctor:
+        return cmd_doctor()
+    if args.integrate:
+        return cmd_integrate(args.integrate, args.picker)
+    if args.remove:
+        return cmd_remove(args.remove)
+
+    files = [Path(f).expanduser().resolve() for f in args.files]
+    files = [f for f in files if f.is_file()]
+    if not files:
+        notify(tr("no_files"), "critical")
+        return 2
+
+    opts = [options(f.suffix) for f in files]
+    common = [t for t in opts[0] if all(t in o for o in opts[1:])]
+    if not common:
+        notify(tr("no_common"), "critical")
+        return 2
+    if args.list:
+        print(" ".join(common))
+        return 0
+
+    target = norm(args.to) if args.to else pick(common, tr("prompt"))
+    if not target:
+        return 1  # menu closed
+    if target not in common:
+        notify(tr("unavailable", fmt=target), "critical")
+        return 2
+
+    if sum(f.stat().st_size for f in files) > 10 * 1024 * 1024:
+        notify(tr("started", n=len(files), fmt=target))
+
+    done: list[Path] = []
+    failed: list[tuple[str, str]] = []
+    for f, o in zip(files, opts):
+        dst = unique(f.with_suffix("." + target))
+        tmp = dst.with_name(f".{dst.stem}.partial{dst.suffix}")
+        try:
+            o[target](f, dst, tmp)
+            if not tmp.exists() or tmp.stat().st_size == 0:
+                raise RuntimeError(tr("empty"))
+            os.replace(tmp, dst)
+            done.append(dst)
+            log(f"OK   {f} -> {dst}")
+        except Exception as e:  # noqa: BLE001
+            tmp.unlink(missing_ok=True)
+            failed.append((f.name, str(e)))
+            log(f"FAIL {f} -> {target}: {e}")
+
+    if done:
+        notify(tr("done_one", name=done[0].name) if len(done) == 1
+               else tr("done_many", n=len(done), fmt=target))
+    for name, err in failed:
+        last = err.splitlines()[-1] if err else "?"
+        notify(tr("failed", name=name, err=last, log=LOG), "critical")
+    return 0 if not failed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
