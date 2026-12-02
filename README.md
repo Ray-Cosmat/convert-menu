@@ -1,200 +1,130 @@
 # convert-menu
 
-**Локальная конвертация файлов из контекстного меню файлового менеджера.** ПКМ по файлу → *Конвертировать* → выбираешь формат → рядом с оригиналом появляется файл с тем же именем и новым расширением. Без графического приложения, без загрузки файлов в интернет и без телеметрии: всё работает на твоём компьютере через проверенные программы (ffmpeg, ImageMagick, LibreOffice, pandoc, poppler).
-
-[English version](file:///home/ray-cosmat/Downloads/convert-menu%20(extracted)/convert-menu/README.md)
-
-Идея навеяна [VERT](https://github.com/VERT-sh/vert) (картинки, аудио, видео и документы), но здесь это небольшой скрипт, который встраивается в файловый менеджер, а не веб-страница. Проект никак не связан с VERT.
+Конвертируй файлы прямо из контекстного меню. Нажал правой кнопкой на файл, выбрал нужный формат, и рядом с оригиналом появился готовый файл с тем же именем.
 
 ```
-photo.png    ──►  photo.jpg
-song.flac    ──►  song.opus
-clip.mkv     ──►  clip.mp4
-report.docx  ──►  report.pdf
+photo.png    →  photo.jpg
+song.flac    →  song.opus
+clip.mkv     →  clip.mp4
+report.docx  →  report.pdf
 ```
 
-## Возможности
+Всё происходит у тебя на компьютере: ничего не загружается на сайты, нет аккаунтов, рекламы и телеметрии. Под капотом обычные проверенные программы (ffmpeg, ImageMagick, LibreOffice, pandoc, poppler), а `convert-menu` просто связывает их с файловым менеджером.
 
-- Один пункт в контекстном меню либо по пункту на каждый формат; предлагаются только форматы, которые подходят для выбранного файла.
-
-- Результат сохраняется рядом с исходником под тем же именем. Существующие файлы не перезаписываются (`photo (1).jpg`, `photo (2).jpg`, …).
-
-- Можно выделить сразу несколько файлов: предлагаются форматы, общие для всех.
-
-- Работает со многими файловыми менеджерами (см. [таблицу](#поддержка-файловых-менеджеров)) и дистрибутивами.
-
-- Недостающие программы определяются автоматически: форматы, которые нельзя получить, просто не показываются.
-
-- Уведомление об успехе или ошибке; подробности пишутся в `~/.cache/convert-menu.log`.
-
-- Интерфейс на русском и английском (по языку системы).
-
-- Один Python-файл, никаких Python-зависимостей (только стандартная библиотека).
-
-## Что умеет конвертировать
-
-| Тип | Из | В |
-| - | - | - |
-| Картинки | png, jpg/jpeg, webp, gif, bmp, tiff, ico, avif\*, heic\*, svg\* | png, jpg, webp, avif\*, gif, bmp, tiff, ico, pdf |
-| Анимированный GIF | gif | mp4, webm (и форматы картинок выше, первый кадр) |
-| Аудио | mp3, wav, flac, ogg, opus, m4a, aac, wma, aiff | mp3, wav, flac, ogg, opus, m4a, aac |
-| Видео | mp4, mkv, webm, avi, mov, flv, wmv, m4v, mpg | mp4, mkv, webm, avi, mov, gif, а также только звук: mp3, ogg, opus, flac, wav, m4a |
-| Текстовые документы | doc, docx, odt, rtf | pdf, docx, odt, rtf, txt, html; docx/odt ещё в md, epub |
-| Таблицы | xls, xlsx, ods, csv | pdf, xlsx, ods, csv, html |
-| Презентации | ppt, pptx, odp | pdf, pptx, odp |
-| Разметка и книги | md, html, txt, rst, tex, epub | md, html, docx, odt, epub, txt, rst |
-| PDF | pdf | png, jpg (только первая страница), txt |
-
-
-\* зависит от того, как собран твой ImageMagick (libheif / librsvg). Команда `convert-menu --doctor` покажет, что именно он умеет читать и записывать.
-
-## Установка
-
-Нужно: Linux, Python 3.9+ и программы-конвертеры для нужных тебе форматов (см. ниже).
-
-```
-git clone https://github.com/TheXtroin/convert-menu.git
-cd convert-menu
-./install.sh --deps        # поставит конвертеры через пакетный менеджер (сначала спросит)
-```
-
-Что делает `install.sh`: копирует `convert-menu` в `~/.local/bin`, затем добавляет пункты в каждый найденный поддерживаемый файловый менеджер. Полезные параметры:
-
-| Параметр | Значение |
-| - | - |
-| `--deps` | поставить конвертеры через pacman / apt / dnf / zypper / xbps / apk (покажет команду и спросит) |
-| `-y` | не спрашивать подтверждение при установке пакетов |
-| `--integrate ski,thunar` | выбрать файловые менеджеры вручную (по умолчанию `auto`, `all` для всех) |
-| `--no-integrate` | только скопировать скрипт |
-| `--picker` | один пункт *Конвертировать…* с меню выбора формата (Ski, Thunar) |
-| `--prefix DIR` | установить в другое место, например `/usr/local` |
-
-
-Удаление: `./uninstall.sh` (убирает скрипт и все созданные им пункты; твои собственные пункты не трогает).
-
-### Зависимости по дистрибутивам
-
-Нужны только программы для тех форматов, которые тебе интересны; `install.sh --deps` использует эти же списки.
-
-| Дистрибутив | Команда |
-| - | - |
-| Arch / Manjaro / EndeavourOS | `sudo pacman -S --needed ffmpeg imagemagick libheif librsvg libreoffice-fresh pandoc-cli poppler libnotify` |
-| Debian / Ubuntu / Mint | `sudo apt install ffmpeg imagemagick libreoffice-writer libreoffice-calc libreoffice-impress pandoc poppler-utils libnotify-bin` |
-| Fedora | `sudo dnf install ffmpeg-free ImageMagick libheif libreoffice-writer libreoffice-calc libreoffice-impress pandoc poppler-utils libnotify` (для mp3/h264 подключи RPM Fusion и поставь `ffmpeg`) |
-| openSUSE | `sudo zypper install ffmpeg ImageMagick libreoffice-writer libreoffice-calc libreoffice-impress pandoc-cli poppler-tools libnotify-tools` |
-| Void | `sudo xbps-install -S ffmpeg ImageMagick libreoffice pandoc poppler-utils libnotify` |
-| Alpine | `sudo apk add ffmpeg imagemagick libreoffice pandoc poppler-utils libnotify` |
-
-
-Ещё нужна одна программа для меню выбора формата: любая из `wofi`, `fuzzel`, `rofi`, `bemenu`, `dmenu`, `zenity`, `kdialog`, `yad` (или `fzf`, если запуск из терминала). Для пунктов «по одному на формат» (Ski, Thunar) она не нужна.
-
-> Названия пакетов проверены лишь частично (Debian/Ubuntu: по системе Ubuntu 24.04); остальные составлены по обычным названиям в дистрибутивах и могут потребовать небольших правок. Если название неверное, создай issue или pull request.
-
-## Поддержка файловых менеджеров
-
-| Файловый менеджер | Как встраивается | Что получаешь |
-| - | - | - |
-| **Ski** | плагин *Custom actions*: JSON-файлы в `~/.config/ski/actions/` | по пункту на формат (или один *Конвертировать…* с `--picker`). Включи плагин: Settings → Plugins → Custom actions |
-| **Thunar** | пользовательские действия в `~/.config/Thunar/uca.xml` | подменю *Конвертировать* с пунктом на каждый формат; перезапусти Thunar: `thunar -q` |
-| **Nautilus** (GNOME Files) | скрипт в `~/.local/share/nautilus/scripts/` | *Скрипты → Конвертировать…* открывает меню формата |
-| **Caja** (MATE) | скрипт в `~/.config/caja/scripts/` | *Скрипты → Конвертировать…* |
-| **Nemo** (Cinnamon) | `~/.local/share/nemo/actions/convert-menu.nemo_action` | *Конвертировать…* |
-| **Dolphin** (KDE) | service menu в `~/.local/share/kio/servicemenus/` | *Конвертировать…* |
-| **PCManFM / PCManFM-Qt** (LXDE, LXQt) | `~/.local/share/file-manager/actions/` | *Конвертировать…* |
-| **Терминальные менеджеры** (ranger, lf, yazi, nnn, mc, …) | привяжи клавишу сам | меню через `fzf` или нумерованный список |
-
-
-Добавить пункты: `convert-menu --integrate auto` (или список, например `--integrate nemo,dolphin`), убрать: `convert-menu --remove all`.
-
-Терминальные менеджеры, примеры (точный синтаксис смотри в документации своего менеджера):
-
-```
-# ranger (rc.conf)
-map X shell convert-menu %s
-# lf (lfrc)
-map X $convert-menu $fx
-```
-
-> **Статус.** Движок конвертации и создаваемые пункты проверены автоматически (`tests/smoke.sh`) на Ubuntu 24.04 с ffmpeg, ImageMagick 6, LibreOffice, pandoc и poppler. Пункты написаны по документации каждого файлового менеджера, но то, как именно каждый из них их показывает (названия, подменю, перезапуск), проверено не везде. Если что-то выглядит не так, создай issue и приложи вывод `convert-menu --doctor`.
-
-## Использование
-
-Из файлового менеджера достаточно нажать ПКМ. Из терминала:
-
-```
-convert-menu photo.png                 # выбрать формат из меню
-convert-menu --to jpg photo.png        # конвертировать сразу
-convert-menu --to mp3 *.flac           # сразу несколько файлов
-convert-menu --list video.mkv          # какие форматы доступны?
-convert-menu --doctor                  # какие программы, меню и файловые менеджеры найдены?
-```
-
-### Меню выбора формата
-
-Программа для меню выбирается автоматически (сначала та, что подходит твоему окружению). Чтобы использовать свою, задай команду в стиле dmenu:
-
-```
-export CONVERT_MENU_PICKER="rofi -dmenu -p Convert"   # читает варианты из stdin, печатает выбранный
-```
-
-При запуске из терминала меню это `fzf` (если установлен) или нумерованный список.
-
-### Настройки
-
-| Переменная | Значение |
-| - | - |
-| `CONVERT_MENU_PICKER` | команда в стиле dmenu для меню выбора формата |
-| `CONVERT_MENU_LANG` | `en` или `ru` (по умолчанию из `LANG`) |
-
-
-Параметры качества (JPEG 92, x264 CRF 23, MP3 VBR q2 и т. д.) это обычные константы в начале скрипта, их легко поменять.
-
-## Если что-то не работает
-
-- **Нужного формата нет в списке.** Запусти `convert-menu --doctor`. Формат показывается, только если установлена его программа и (для картинок) твой ImageMagick умеет его записывать.
-
-- **Ничего не происходит / нет уведомлений.** Установи `libnotify` (`notify-send`). Ошибки всегда пишутся в `~/.cache/convert-menu.log`.
-
-- **Меню не появляется.** Установи одну из программ для меню, перечисленных выше, или задай `CONVERT_MENU_PICKER`.
-
-- **Пунктов нет в файловом менеджере.** Перезапусти его (`thunar -q`, `nautilus -q`, `nemo -q`); в Ski включи *Custom actions*; в старых версиях Plasma 5 service menus могут лежать в `~/.local/share/kservices5/ServiceMenus/` (скопируй туда `convert-menu.desktop`).
-
-- **Картинка → PDF не работает на Debian/Ubuntu.** В `policy.xml` ImageMagick PDF может быть запрещён; при желании поправь `/etc/ImageMagick-6/policy.xml` (или `-7`).
-
-- **Конвертация через LibreOffice в первый раз медленная.** Он создаёт свой профиль в `/tmp` (поэтому работает и при открытом LibreOffice).
-
-## Ограничения
-
-- PDF → картинка конвертирует только первую страницу; PDF → docx не поддерживается.
-
-- Вёрстка офисных документов после конвертации может немного отличаться (их рендерит LibreOffice).
-
-- Видео перекодируется и может конвертироваться долго; конвертация «с потерями в с потерями» ухудшает качество.
-
-- Нет архивов, OCR и диалога с настройками. Pull request'ы приветствуются.
+Идея подсмотрена у [VERT](https://github.com/VERT-sh/vert), только здесь нет окна и сайта: это маленький скрипт, который встраивается в меню. С VERT проект никак не связан.
 
 ## Как это работает
 
-`convert-menu` смотрит на расширения выбранных файлов, строит список целевых форматов по установленным программам, спрашивает тебя (или берёт `--to`) и запускает нужный конвертер, записывая результат во временный скрытый файл в той же папке. При успехе файл переименовывается в итоговый, при ошибке удаляется, поэтому недописанных результатов не остаётся.
+- В меню показываются только те форматы, которые подходят для выбранного файла.
+- Результат сохраняется в ту же папку под тем же именем. Если такой файл уже есть, новый получит имя вроде `photo (1).jpg`. Ничего не перезаписывается.
+- Можно выделить сразу несколько файлов, тогда предложатся форматы, подходящие всем.
+- Когда конвертация закончилась или не получилась, придёт уведомление. Подробности ошибок лежат в `~/.cache/convert-menu.log`.
+- Если какой-то программы нет, соответствующие форматы просто не появятся в списке.
 
-| Конвертер | Для чего |
-| - | - |
-| ImageMagick | картинки |
-| ffmpeg | аудио, видео, анимированный GIF |
-| LibreOffice (headless) | doc/docx/odt/rtf, xls/xlsx/ods/csv, ppt/pptx/odp |
-| pandoc | md, html, txt, rst, tex, epub, docx/odt → md |
-| poppler | PDF → png/jpg/txt |
+## Что умеет конвертировать
 
+- **Картинки:** png, jpg, webp, gif, bmp, tiff, ico, и ещё avif, heic, svg (если твой ImageMagick их поддерживает). Результат можно сделать в png, jpg, webp, gif, bmp, tiff, ico, pdf (и avif).
+- **Анимированный gif:** в mp4 и webm.
+- **Аудио:** mp3, wav, flac, ogg, opus, m4a, aac (и wma, aiff на входе).
+- **Видео:** mp4, mkv, webm, avi, mov (и flv, wmv, m4v, mpg на входе). Можно сделать gif или вытащить только звук.
+- **Документы:** docx, odt, rtf, doc в pdf, docx, odt, rtf, txt, html (docx и odt ещё в md и epub).
+- **Таблицы:** xlsx, xls, ods, csv в pdf, xlsx, ods, csv, html.
+- **Презентации:** pptx, ppt, odp в pdf, pptx, odp.
+- **Текст и разметка:** md, html, txt, rst, tex, epub друг в друга и в docx, odt.
+- **PDF:** в png или jpg (только первая страница) и в txt.
 
-## Разработка
+## Что нужно
 
+Linux, Python 3.9 или новее и программы для тех форматов, которые тебе нужны. Ставить все сразу не обязательно.
+
+## Установка
+
+```sh
+git clone https://github.com/Ray-Cosmat/convert-menu.git
+cd convert-menu
+./install.sh --deps
 ```
-sh tests/smoke.sh        # конвертирует сгенерированные файлы; тесты без нужных программ пропускаются
+
+Скрипт сам определит твой дистрибутив, покажет команду установки нужных программ и спросит разрешение. Потом он положит `convert-menu` в `~/.local/bin` и добавит пункты во все файловые менеджеры, которые найдёт у тебя в системе.
+
+Другие параметры `install.sh`:
+
+- `-y` не спрашивать подтверждение при установке пакетов;
+- `--integrate ski,thunar` выбрать файловые менеджеры вручную (`auto` по умолчанию, `all` для всех);
+- `--no-integrate` только скопировать скрипт;
+- `--picker` один пункт «Конвертировать…» с меню выбора формата вместо списка пунктов (для Ski и Thunar);
+- `--prefix /usr/local` поставить в другое место.
+
+Убрать всё: `./uninstall.sh`. Он удалит скрипт и пункты, которые создал сам. Твои собственные пункты меню останутся на месте.
+
+### Если хочешь поставить программы вручную
+
+| Дистрибутив | Команда |
+|---|---|
+| Arch и производные | `sudo pacman -S --needed ffmpeg imagemagick libheif librsvg libreoffice-fresh pandoc-cli poppler libnotify` |
+| Debian, Ubuntu, Mint | `sudo apt install ffmpeg imagemagick libreoffice-writer libreoffice-calc libreoffice-impress pandoc poppler-utils libnotify-bin` |
+| Fedora | `sudo dnf install ffmpeg-free ImageMagick libheif libreoffice-writer libreoffice-calc libreoffice-impress pandoc poppler-utils libnotify` |
+| openSUSE, Void, Alpine | списки пакетов есть в начале `install.sh` |
+
+На Fedora для mp3 и h264 нужен полноценный `ffmpeg` из RPM Fusion.
+
+Ещё нужна программа для меню выбора формата: любая из `wofi`, `fuzzel`, `rofi`, `bemenu`, `dmenu`, `zenity`, `kdialog`, `yad`. Для Ski и Thunar с отдельными пунктами на каждый формат она не требуется.
+
+Названия пакетов проверены не полностью: для Debian и Ubuntu я сверял их на Ubuntu 24.04, остальные написаны по привычным названиям и могут потребовать правок. Если что-то не так, дай знать через issue.
+
+## Файловые менеджеры
+
+После установки пункты появляются так:
+
+- **Ski:** отдельные пункты «Конвертировать в PNG» и так далее. Нужно включить плагин: Settings → Plugins → Custom actions.
+- **Thunar:** подменю «Конвертировать» с пунктом на каждый формат. После установки перезапусти его: `thunar -q`.
+- **Nautilus (GNOME Файлы) и Caja:** пункт «Скрипты → Конвертировать…», открывает меню выбора формата.
+- **Nemo, Dolphin, PCManFM:** пункт «Конвертировать…».
+- **Терминальные менеджеры (ranger, lf, yazi, nnn):** автоматической установки нет, привяжи клавишу сам. Например, для ranger (`rc.conf`) `map X shell convert-menu %s`, для lf (`lfrc`) `map X $convert-menu $fx`. Точный синтаксис смотри в документации своего менеджера.
+
+Добавить пункты вручную: `convert-menu --integrate auto` (или список, например `--integrate nemo,dolphin`). Убрать: `convert-menu --remove all`.
+
+**Честно о проверках.** Конвертацию и создание пунктов я проверял автоматическими тестами (`tests/smoke.sh`) на Ubuntu 24.04. А вот как именно каждый файловый менеджер покажет эти пункты (названия, подменю, нужен ли перезапуск), проверено не везде. Если у тебя что-то выглядит неправильно, создай issue и приложи вывод `convert-menu --doctor`.
+
+## Как пользоваться из терминала
+
+```sh
+convert-menu photo.png               # выбрать формат из меню
+convert-menu --to jpg photo.png      # сразу в jpg, без меню
+convert-menu --to mp3 *.flac         # сразу несколько файлов
+convert-menu --list video.mkv        # какие форматы доступны для файла
+convert-menu --doctor                # что найдено в системе, а чего не хватает
 ```
 
-Чтобы добавить формат: впиши его в таблицы в начале `convert-menu` (списки источников и целей) и, если нужны особые параметры, в `AUDIO_ARGS` / `VIDEO_ARGS` или в подходящую функцию `conv_*`.
+Меню выбора формата подбирается под твоё окружение само. Если хочешь свою программу, укажи её командой в стиле dmenu:
+
+```sh
+export CONVERT_MENU_PICKER="rofi -dmenu -p Convert"
+```
+
+При запуске из терминала вместо меню используется `fzf` (если он есть) или простой нумерованный список. Язык интерфейса берётся из настроек системы; принудительно: `CONVERT_MENU_LANG=en` или `ru`.
+
+## Если что-то не работает
+
+- **Нужного формата нет в списке.** Запусти `convert-menu --doctor`: он покажет, каких программ не хватает.
+- **Нет уведомлений.** Установи `libnotify`. Ошибки в любом случае пишутся в `~/.cache/convert-menu.log`.
+- **Не появляется меню выбора формата.** Поставь любую из программ для меню (см. выше) или задай `CONVERT_MENU_PICKER`.
+- **Пунктов нет в файловом менеджере.** Перезапусти его (`thunar -q`, `nautilus -q`, `nemo -q`), в Ski включи плагин Custom actions.
+- **Картинка в PDF не конвертируется на Debian или Ubuntu.** В настройках ImageMagick (`/etc/ImageMagick-6/policy.xml`) PDF иногда запрещён.
+
+## Чего скрипт не умеет
+
+- PDF в картинку конвертируется только для первой страницы, а PDF в docx не поддерживается.
+- Офисные документы после конвертации могут выглядеть чуть иначе: их обрабатывает LibreOffice.
+- Видео перекодируется, это может занять время и немного снизить качество.
+- Нет архивов, распознавания текста и окна с тонкими настройками. Если хочешь что-то добавить, присылай pull request.
+
+## Для разработчиков
+
+Проверка: `sh tests/smoke.sh`. Он создаёт тестовые файлы, конвертирует их и проверяет результат (тесты, для которых не хватает программ, пропускаются).
+
+Чтобы добавить формат, впиши его в таблицы в начале файла `convert-menu`. Если нужны особые параметры кодирования, поправь `AUDIO_ARGS`, `VIDEO_ARGS` или подходящую функцию `conv_*`.
 
 ## Лицензия
 
-MIT, см. [LICENSE](file:///home/ray-cosmat/Downloads/convert-menu%20(extracted)/convert-menu/LICENSE).
-
+MIT, см. файл [LICENSE](LICENSE).
